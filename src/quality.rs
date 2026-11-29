@@ -333,13 +333,10 @@ fn decode_quality_for_text(text: &str, suspicious_chunk_ratio: f64) -> DecodeQua
     }
 
     let ascii_alpha = text.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
-    let symbols = text
-        .chars()
-        .filter(|ch| !ch.is_alphanumeric() && !ch.is_whitespace())
-        .count();
+    let symbols = text.chars().filter(|ch| is_symbol(*ch)).count();
     let non_ascii_symbols = text
         .chars()
-        .filter(|ch| !ch.is_ascii() && !ch.is_alphanumeric() && !ch.is_whitespace())
+        .filter(|ch| !ch.is_ascii() && is_symbol(*ch))
         .count();
     let mojibake_chars = text.chars().filter(|ch| is_mojibake_marker(*ch)).count();
 
@@ -364,6 +361,16 @@ fn decode_quality_for_text(text: &str, suspicious_chunk_ratio: f64) -> DecodeQua
         ascii_alpha_ratio,
         suspicious_chunk_ratio,
     }
+}
+
+/// Neither a letter, digit nor space. Combining marks (a Devanagari virama or nukta, a Tamil
+/// pulli) and the joiners Indic text puts inside words are part of a word, not symbols: counted
+/// as symbols, every clean Hindi, Tamil or Gujarati page read as a decode failure.
+fn is_symbol(ch: char) -> bool {
+    !ch.is_alphanumeric()
+        && !ch.is_whitespace()
+        && !unicode_normalization::char::is_combining_mark(ch)
+        && !matches!(ch, '\u{200c}' | '\u{200d}')
 }
 
 fn looks_like_decode_garbled(text: &str) -> bool {
@@ -849,6 +856,22 @@ mod tests {
 
         let (status, _) = decide_quality(20_000, 10, 0.0, 0.20, decode.confidence, 1.0);
         assert_eq!(status, ParseQualityStatus::LikelyGarbled);
+    }
+
+    #[test]
+    fn clean_indic_text_is_not_a_decode_failure() {
+        // A Madhya Pradesh Act in Hindi and a Tamil Nadu Act (Tesseract and the State's own
+        // text layer): 1,203 of 1,674 OCR'd State Acts were refused as garbled before.
+        for text in [
+            "मध्यप्रदेश राज्य की आकस्मिकता निधि की स्थापना करने तथा उसे बनाये रखने के लिये व्यवस्था करने के हेतु अधिनियम। \
+             भारत गणराज्य के सातवें वर्ष में मध्यप्रदेश विधान मण्डल द्वारा निम्नलिखित रूप में यह अधिनियमित हो :—",
+            "1999ஆம்\u{200c} ஆண்டு தமிழ்நாடு வழக்குரைஞர்\u{200c} எழுத்தர்களின்\u{200c} நலநிதிச்\u{200c} சட்டம்\u{200c} \
+             (தமிழ்நாடு சட்ட எண்\u{200c} 25/1999) அக்டோபர்\u{200c} 31 அன்று இருந்தவாறு",
+        ] {
+            let quality = assess_text_quality(text);
+            assert!(!quality.suspected_garbled_text(), "{:?}", quality.findings);
+            assert!(!decode_quality_is_suspicious(&quality.decode), "{:?}", quality.decode);
+        }
     }
 
     #[test]

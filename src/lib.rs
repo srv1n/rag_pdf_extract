@@ -47,6 +47,7 @@ mod chunk_accumulator;
 pub mod classifier;
 mod cmap;
 mod stream_budgets;
+mod trailer_repair;
 use stream_budgets::{accounted_stream_bytes, bounded_flate_decode};
 use stream_budgets::validate_document_budgets;
 pub mod document;
@@ -4166,7 +4167,7 @@ impl<'a> Processor<'a> {
 
                                         let char = font.decode_char(c);
 
-                                        let text_trm = gs.ctm.post_transform(&gs.ts.tm);
+                                        let text_trm = gs.ts.tm.post_transform(&gs.ctm);
                                         let device_trm = text_trm.post_transform(&flip_ctm);
                                         let (x, y) = (device_trm.m31, device_trm.m32);
                                         let transformed_font_size_vec = text_trm.transform_vector(
@@ -4390,7 +4391,7 @@ impl<'a> Processor<'a> {
 
                             let char = font.decode_char(c);
 
-                            let text_trm = gs.ctm.post_transform(&gs.ts.tm);
+                            let text_trm = gs.ts.tm.post_transform(&gs.ctm);
                             let device_trm = text_trm.post_transform(&flip_ctm);
                             let (x, y) = (device_trm.m31, device_trm.m32);
                             let transformed_font_size_vec =
@@ -4655,7 +4656,7 @@ impl<'a> Processor<'a> {
 
                             let ch = font.decode_char(c);
 
-                            let text_trm = gs.ctm.post_transform(&ts.tm);
+                            let text_trm = ts.tm.post_transform(&gs.ctm);
                             let device_trm = text_trm.post_transform(&flip_ctm);
                             let (x, y) = (device_trm.m31, device_trm.m32);
                             let transformed_font_size_vec =
@@ -4766,7 +4767,7 @@ impl<'a> Processor<'a> {
 
                                 let ch = font.decode_char(c);
 
-                                let text_trm = gs.ctm.post_transform(&ts.tm);
+                                let text_trm = ts.tm.post_transform(&gs.ctm);
                                 let device_trm = text_trm.post_transform(&flip_ctm);
                                 let (x, y) = (device_trm.m31, device_trm.m32);
                                 let transformed_font_size_vec =
@@ -4948,7 +4949,6 @@ impl<'a> Processor<'a> {
                     mc_stack.pop();
                 }
                 "Do" => {
-                    let xobject: &Dictionary = get(&doc, resources, b"XObject");
                     let Some(name) = operation
                         .operands
                         .first()
@@ -4957,7 +4957,23 @@ impl<'a> Processor<'a> {
                         warn!("Skipping malformed Do operator on page {}", page_num);
                         continue;
                     };
-                    let xf: &Stream = get(&doc, xobject, name);
+                    let xf = doc
+                        .get_dict_in_dict(resources, b"XObject")
+                        .and_then(|objects| objects.get(name))
+                        .and_then(|object| doc.dereference(object))
+                        .and_then(|(_, object)| object.as_stream());
+                    let xf = match xf {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            warn!(
+                                "Skipping XObject {} on page {}: {}",
+                                String::from_utf8_lossy(name),
+                                page_num,
+                                error
+                            );
+                            continue;
+                        }
+                    };
 
                     // Only process XObject if OCR handler is available
                     if ocr_route {
@@ -5063,8 +5079,9 @@ impl<'a> Processor<'a> {
                                     Transform::identity()
                                 };
 
-                                let child_name = xobject
-                                    .get(name)
+                                let child_name = doc
+                                    .get_dict_in_dict(resources, b"XObject")
+                                    .and_then(|objects| objects.get(name))
                                     .ok()
                                     .and_then(|obj| match obj {
                                         Object::Reference(id) => Some(format!("{id:?}")),
@@ -7299,6 +7316,7 @@ pub struct ChunkLocation {
 pub enum RepairKind {
     HeaderGarbageStripped,
     TruncatedEofRepaired,
+    MissingTrailerSizeRepaired,
 }
 
 /// A password whose secret value is never exposed by formatting.
@@ -7631,6 +7649,12 @@ pub(crate) fn load_pdf_from_mem(
                 append_missing_eof(&mut repaired);
                 repairs.push(RepairKind::TruncatedEofRepaired);
             }
+            if matches!(&first_error, OutputError::InvalidStructure { message, .. } if message == "invalid file trailer") {
+                if let Some(with_size) = trailer_repair::restore_missing_size(&repaired) {
+                    repaired = with_size;
+                    repairs.push(RepairKind::MissingTrailerSizeRepaired);
+                }
+            }
             if repairs.is_empty() {
                 Err(first_error)
             } else {
@@ -7642,6 +7666,13 @@ pub(crate) fn load_pdf_from_mem(
                         validate_document_budgets(&document, options)
                             .map_err(|error| error.with_repair_attempted(true))?;
                         Ok(LoadedPdf { document, repairs })
+                    }
+                    Err(error @ OutputError::Encrypted { .. })
+                        if repairs.contains(&RepairKind::MissingTrailerSizeRepaired) =>
+                    {
+                        Err(error
+                            .with_estimated_pages(estimated_pages)
+                            .with_repair_attempted(true))
                     }
                     Err(_) => {
                         // Preserve the semantic error from the original
