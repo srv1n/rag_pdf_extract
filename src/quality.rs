@@ -336,7 +336,7 @@ fn decode_quality_for_text(text: &str, suspicious_chunk_ratio: f64) -> DecodeQua
     let symbols = text.chars().filter(|ch| is_symbol(*ch)).count();
     let non_ascii_symbols = text
         .chars()
-        .filter(|ch| !ch.is_ascii() && is_symbol(*ch))
+        .filter(|ch| !ch.is_ascii() && is_symbol(*ch) && !is_text_punctuation(*ch))
         .count();
     let mojibake_chars = text.chars().filter(|ch| is_mojibake_marker(*ch)).count();
 
@@ -371,6 +371,21 @@ fn is_symbol(ch: char) -> bool {
         && !ch.is_whitespace()
         && !unicode_normalization::char::is_combining_mark(ch)
         && !matches!(ch, '\u{200c}' | '\u{200d}')
+}
+
+/// Punctuation that clean text outside ASCII uses: curly quotes, dashes and ellipses, the Devanagari
+/// danda, CJK and full-width stops and commas. Not a decode artifact, however dense (a Hindi Act ends
+/// every clause with a danda).
+fn is_text_punctuation(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2010..=0x2027 // dashes, quotes, bullet, ellipsis
+        | 0x2030..=0x205e // per mille, primes, guillemets
+        | 0x00a7 | 0x00ab | 0x00b6 | 0x00b7 | 0x00bb // section, pilcrow, middle dot, guillemets
+        | 0x0964 | 0x0965 // danda, double danda
+        | 0x0970 // Devanagari abbreviation sign
+        | 0x3000..=0x303f // CJK punctuation
+        | 0xff01..=0xff0f | 0xff1a..=0xff20 | 0xff3b..=0xff40 | 0xff5b..=0xff65 // full-width punctuation
+    )
 }
 
 fn looks_like_decode_garbled(text: &str) -> bool {
@@ -804,7 +819,8 @@ mod tests {
 
     #[test]
     fn mixed_case_cipher_is_still_flagged() {
-        let cipher = "Tkh Prsdng Ftcr Lbqr Crt Hld Thtz Mplvy Wsnt Ntld Bckwgs Strc Prtn Rdr Trbnl \
+        let cipher =
+            "Tkh Prsdng Ftcr Lbqr Crt Hld Thtz Mplvy Wsnt Ntld Bckwgs Strc Prtn Rdr Trbnl \
             Grmn Hgh Crt Mnt Dpstd Pllnt Pyrsnt Rdrs Shll Rtrnd Pplnt Dspsd Crdngly Cssts";
         let quality = assess_text_quality(cipher);
 
@@ -871,6 +887,29 @@ mod tests {
             let quality = assess_text_quality(text);
             assert!(!quality.suspected_garbled_text(), "{:?}", quality.findings);
             assert!(!decode_quality_is_suspicious(&quality.decode), "{:?}", quality.decode);
+        }
+    }
+
+    #[test]
+    fn dense_text_punctuation_is_not_a_decode_failure() {
+        // Short clauses, each closed by a danda or wrapped in curly quotes: one chunk of a Hindi Act,
+        // a Chinese judgment and an English one.
+        for text in [
+            "धारा १। परिभाषा। इस अधिनियम में। राज्य सरकार। अधिसूचना द्वारा। नियम बनायेगी॥ ",
+            "本院认为，原审判决认定事实清楚。适用法律正确，“驳回上诉”。维持原判。",
+            "“Held,” said the Court — “the appeal fails…” ‘Costs’ follow; § 12 applies.",
+        ] {
+            let quality = assess_text_quality(&text.repeat(4));
+            assert!(
+                !quality.suspected_garbled_text(),
+                "{text}: {:?}",
+                quality.findings
+            );
+            assert!(
+                !decode_quality_is_suspicious(&quality.decode),
+                "{text}: {:?}",
+                quality.decode
+            );
         }
     }
 
