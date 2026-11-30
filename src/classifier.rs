@@ -335,7 +335,7 @@ fn scan_page_operators(document: &Document, page_id: ObjectId) -> OperatorStats 
     let Ok(content) = document.get_page_content(page_id) else {
         return OperatorStats::default();
     };
-    let Ok(content) = Content::decode(&content) else {
+    let Ok(content) = crate::content_comments::decode(&content) else {
         return OperatorStats::default();
     };
     let mut visited = HashSet::new();
@@ -346,7 +346,7 @@ fn scan_page_content_without_resources(document: &Document, page_id: ObjectId) -
     let Ok(content) = document.get_page_content(page_id) else {
         return OperatorStats::default();
     };
-    let Ok(content) = Content::decode(&content) else {
+    let Ok(content) = crate::content_comments::decode(&content) else {
         return OperatorStats::default();
     };
     let mut stats = OperatorStats::default();
@@ -403,7 +403,7 @@ fn scan_content(
                     .and_then(|object| object_dictionary(document, object))
                     .unwrap_or(resources);
                 let content = decoded_stream_content(stream);
-                if let Ok(content) = Content::decode(&content) {
+                if let Ok(content) = crate::content_comments::decode(&content) {
                     stats.add(scan_content(
                         document,
                         &content,

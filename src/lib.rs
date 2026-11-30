@@ -46,6 +46,7 @@ mod encodings;
 mod chunk_accumulator;
 pub mod classifier;
 mod cmap;
+mod content_comments;
 mod stream_budgets;
 mod trailer_repair;
 use stream_budgets::{accounted_stream_bytes, bounded_flate_decode};
@@ -1842,12 +1843,12 @@ impl<'a> PdfFont for PdfSimpleFont<'a> {
                     );
                     // some pdf's like http://arxiv.org/pdf/2312.00064v1 are missing entries in their unicode map but do have
                     // entries in the encoding.
-                    let encoding = self
+                    // A code missing from both maps reads as nothing; it used to panic and empty the page.
+                    let s = self
                         .encoding
                         .as_ref()
-                        .map(|x| &x[..])
-                        .expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
+                        .map(|encoding| to_utf8(&encoding[..], &slice))
+                        .unwrap_or_default();
                     trace!("falling back to encoding {} -> {:?}", char, s);
                     s
                 }
@@ -1914,12 +1915,11 @@ impl<'a> PdfFont for PdfType3Font<'a> {
                         &format!("{}:missing-type3:{}", font_key, char),
                         &format!("char={} font={:?}", char, self.font),
                     );
-                    let encoding = self
+                    let s = self
                         .encoding
                         .as_ref()
-                        .map(|x| &x[..])
-                        .expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
+                        .map(|encoding| to_utf8(&encoding[..], &slice))
+                        .unwrap_or_default();
                     trace!("falling back to type3 encoding {} -> {:?}", char, s);
                     s
                 }
@@ -1957,56 +1957,52 @@ struct PdfCIDFont<'a> {
     default_width: Option<f64>, // only used for CID fonts and we should probably brake out the different font types
 }
 
+/// A font's ToUnicode map. A map that cannot be read is dropped with a warning, so the font
+/// decodes through its encoding: a broken map used to panic, and every page using the font
+/// read as empty (India Code State Acts from OmniPage and Acrobat Distiller).
 fn get_unicode_map<'a>(doc: &'a Document, font: &'a Dictionary) -> Option<HashMap<u32, String>> {
     let to_unicode = maybe_get_obj(doc, font, b"ToUnicode");
     dlog!("ToUnicode: {:?}", to_unicode);
-    let mut unicode_map = None;
     match to_unicode {
         Some(&Object::Stream(ref stream)) => {
             let contents = get_contents(stream);
-            dlog!("Stream: {}", String::from_utf8(contents.clone()).unwrap());
-
-            let cmap = crate::cmap::get_unicode_map(&contents).unwrap();
+            let cmap = match crate::cmap::get_unicode_map(&contents) {
+                Ok(cmap) => cmap,
+                Err(e) => {
+                    warn!("ignoring unreadable ToUnicode map: {e}");
+                    return None;
+                }
+            };
             let mut unicode = HashMap::new();
             // "It must use the beginbfchar, endbfchar, beginbfrange, and endbfrange operators to
             // define the mapping from character codes to Unicode character sequences expressed in
             // UTF-16BE encoding."
             for (&k, v) in cmap.iter() {
-                let mut be: Vec<u16> = Vec::new();
-                let mut i = 0;
-                assert!(v.len() % 2 == 0);
-                while i < v.len() {
-                    be.push(((v[i] as u16) << 8) | v[i + 1] as u16);
-                    i += 2;
+                if v.len() % 2 != 0 {
+                    continue;
                 }
-                match &be[..] {
-                    [0xd800..=0xdfff] => {
-                        // this range is not specified as not being encoded
-                        // we ignore them so we don't an error from from_utt16
-                        continue;
-                    }
-                    _ => {}
+                let be: Vec<u16> = v.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+                // A lone surrogate is not text; String::from_utf16 rejects it.
+                if let Ok(s) = String::from_utf16(&be) {
+                    unicode.insert(k, s);
                 }
-                let s = String::from_utf16(&be).unwrap();
-
-                unicode.insert(k, s);
             }
-            unicode_map = Some(unicode);
-
-            dlog!("map: {:?}", unicode_map);
+            dlog!("map: {:?}", unicode);
+            Some(unicode)
         }
-        None => {}
+        None => None,
         Some(&Object::Name(ref name)) => {
             let name = pdf_to_utf8(name);
             if name != "Identity-H" && name != "Identity-V" {
-                todo!("unsupported ToUnicode name: {:?}", name);
+                warn!("ignoring unsupported ToUnicode name: {:?}", name);
             }
+            None
         }
-        _ => {
-            panic!("unsupported cmap {:?}", to_unicode)
+        Some(other) => {
+            warn!("ignoring unsupported ToUnicode object: {:?}", other.type_name());
+            None
         }
     }
-    unicode_map
 }
 
 impl<'a> PdfCIDFont<'a> {
@@ -3299,7 +3295,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         ColorSpace::ICCBased(get_contents(stream))
                     }
                     "CalGray" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::CalGray(CalGray {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3307,7 +3303,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         })
                     }
                     "CalRGB" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::CalRGB(CalRGB {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3316,7 +3312,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         })
                     }
                     "Lab" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::Lab(Lab {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3903,7 +3899,7 @@ impl<'a> Processor<'a> {
         let mut page_char_counter = 0usize; // Track character position in page
         let mut current_segment_start = 0usize; // Start position of current segment
 
-        let content = match Content::decode(&content) {
+        let content = match content_comments::decode(&content) {
             Ok(content) => content,
             Err(e) => {
                 warn!(
