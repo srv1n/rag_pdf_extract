@@ -184,3 +184,50 @@ fn image_working_set_observed_bytes_exclude_previous_streams() {
         error
     );
 }
+
+/// UGC Act 1956 (India Code State Acts, 79 pages): its Separation colour spaces name a CalRGB
+/// alternate whose dictionary is an indirect reference. The reader expected an inline dictionary,
+/// panicked on every such page and returned 342 characters of 123,000.
+#[test]
+fn separation_with_referenced_cal_alternate_keeps_page_text() {
+    for (family, params) in [
+        ("CalRGB", dictionary! { "WhitePoint" => vec![0.9505.into(), 1.into(), 1.089.into()] }),
+        ("CalGray", dictionary! { "WhitePoint" => vec![0.9505.into(), 1.into(), 1.089.into()] }),
+        ("Lab", dictionary! { "WhitePoint" => vec![0.9505.into(), 1.into(), 1.089.into()] }),
+    ] {
+        let mut doc = pdf_document(1);
+        let params = doc.add_object(params);
+        let tint = dictionary! {
+            "FunctionType" => 2, "Domain" => vec![0.into(), 1.into()], "N" => 1,
+            "C0" => vec![1.into(), 1.into(), 1.into()], "C1" => vec![0.into(), 0.into(), 0.into()],
+        };
+        let separation: Vec<Object> = vec![
+            "Separation".into(),
+            "Spot".into(),
+            vec![Object::Name(family.into()), params.into()].into(),
+            tint.into(),
+        ];
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding",
+        });
+        let content = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"/CS0 cs 1 scn BT /F1 12 Tf 72 720 Td (Application of Act to institutions) Tj ET".to_vec(),
+        ));
+        let page = *doc.get_pages().values().next().unwrap();
+        let page = doc.get_dictionary_mut(page).unwrap();
+        page.set(
+            "Resources",
+            dictionary! { "Font" => dictionary! { "F1" => font }, "ColorSpace" => dictionary! { "CS0" => separation } },
+        );
+        page.set("Contents", content);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let text = extract_text_from_mem(&bytes, None).expect(family);
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>().join(" "),
+            "Application of Act to institutions",
+            "{family}"
+        );
+    }
+}
