@@ -1327,7 +1327,8 @@ pub(crate) fn output_doc_with_ocr_telemetry(
         .flat_map(|(_, _, segments)| segments)
         .collect();
 
-    let text_segments = super::running_matter::remove_running_matter(text_segments, &page_heights);
+    let (text_segments, footnotes) =
+        super::running_matter::remove_running_matter(text_segments, &page_heights);
 
     // Merge continuation segments: if a segment ends with space (continuation marker)
     // and the next segment on the same page doesn't start a new paragraph, join them
@@ -1434,6 +1435,7 @@ pub(crate) fn output_doc_with_ocr_telemetry(
             other => other,
         });
 
+        all_segments.extend(footnotes);
         all_segments
     };
 
@@ -2073,6 +2075,8 @@ fn bbox_union_from_positions(page_positions: &[PagePosition]) -> Option<Bounding
 fn clean_located_text_for_indexing(located: &LocatedText) -> LocatedText {
     let chars: Vec<char> = located.text.chars().collect();
     let mut out = String::new();
+    // Every mutation of out appends one Unicode scalar, not one byte.
+    let mut output_chars = 0usize;
     let mut spans = Vec::new();
     let mut idx = 0usize;
     let mut pending_whitespace_refs: Vec<SourceRef> = Vec::new();
@@ -2112,8 +2116,9 @@ fn clean_located_text_for_indexing(located: &LocatedText) -> LocatedText {
         if normalized == ' ' {
             collect_source_refs(located, idx, &mut pending_whitespace_refs);
             if !out.ends_with(' ') && !out.ends_with('\n') {
-                let start = out.chars().count();
+                let start = output_chars;
                 out.push(' ');
+                output_chars += 1;
                 push_clean_span(
                     &mut spans,
                     start,
@@ -2132,8 +2137,9 @@ fn clean_located_text_for_indexing(located: &LocatedText) -> LocatedText {
         if normalized == '\n' {
             collect_source_refs(located, idx, &mut pending_whitespace_refs);
             if !out.ends_with('\n') {
-                let start = out.chars().count();
+                let start = output_chars;
                 out.push('\n');
+                output_chars += 1;
                 push_clean_span(
                     &mut spans,
                     start,
@@ -2149,8 +2155,9 @@ fn clean_located_text_for_indexing(located: &LocatedText) -> LocatedText {
             continue;
         }
 
-        let start = out.chars().count();
+        let start = output_chars;
         out.push(normalized);
+        output_chars += 1;
         if let Some(source) = source_for_char(located, idx, normalized) {
             push_clean_span(&mut spans, start, start + 1, source);
         }
@@ -2430,6 +2437,34 @@ pub fn parse_pdf(
     clean_text: Option<bool>, // Clean text for indexing (default: true)
     options: ExtractionOptions,
 ) -> Result<Vec<ExtractionResult>, OutputError> {
+    parse_pdf_with_report(
+        file_path,
+        source_id,
+        source_type,
+        ocr_config,
+        ocr_cache,
+        _resume,
+        max_tokens,
+        laparams,
+        clean_text,
+        options,
+    )
+    .map(|report| report.results)
+}
+
+/// Parse a PDF and return the same production diagnostics emitted to the log.
+pub fn parse_pdf_with_report(
+    file_path: &str,
+    source_id: i64,
+    source_type: &str,
+    ocr_config: Option<crate::OcrConfig>,
+    ocr_cache: Option<&str>,
+    _resume: Option<bool>, // Kept for compatibility
+    max_tokens: Option<usize>,
+    laparams: Option<crate::LAParams>,
+    clean_text: Option<bool>, // Clean text for indexing (default: true)
+    options: ExtractionOptions,
+) -> Result<crate::PdfParseReport, OutputError> {
     let _ = ocr_cache;
     let loaded = crate::load_pdf_from_path(file_path, &options)?;
     let doc = loaded.document;
@@ -2480,6 +2515,7 @@ pub fn parse_pdf(
     };
 
     if layout_requested && should_probe_no_layout {
+        let layout_skips = ocr_telemetry.take_skipped_xobjects();
         let mut no_layout_results = output_doc_new_schema_with_ocr_telemetry(
             &doc,
             ocr_handler.as_ref(),
@@ -2523,7 +2559,7 @@ pub fn parse_pdf(
                 layout_chars,
                 no_layout_chars
             );
-            log_production_telemetry(
+            let telemetry = log_production_telemetry(
                 file_path,
                 &doc,
                 &no_layout_results,
@@ -2535,10 +2571,14 @@ pub fn parse_pdf(
                 Some(no_layout_chars),
                 &ocr_telemetry,
             );
-            return Ok(no_layout_results);
+            return Ok(crate::PdfParseReport {
+                results: no_layout_results,
+                telemetry,
+            });
         }
 
-        log_production_telemetry(
+        ocr_telemetry.restore_skipped_xobjects(layout_skips);
+        let telemetry = log_production_telemetry(
             file_path,
             &doc,
             &layout_results,
@@ -2550,10 +2590,13 @@ pub fn parse_pdf(
             Some(no_layout_chars),
             &ocr_telemetry,
         );
-        return Ok(layout_results);
+        return Ok(crate::PdfParseReport {
+            results: layout_results,
+            telemetry,
+        });
     }
 
-    log_production_telemetry(
+    let telemetry = log_production_telemetry(
         file_path,
         &doc,
         &layout_results,
@@ -2565,7 +2608,10 @@ pub fn parse_pdf(
         None,
         &ocr_telemetry,
     );
-    Ok(layout_results)
+    Ok(crate::PdfParseReport {
+        results: layout_results,
+        telemetry,
+    })
 }
 
 fn log_production_telemetry(
@@ -2579,7 +2625,7 @@ fn log_production_telemetry(
     layout_normalized_chars: Option<usize>,
     no_layout_normalized_chars: Option<usize>,
     ocr_telemetry: &crate::OcrImageTelemetry,
-) {
+) -> crate::ProductionTelemetry {
     let page_dimensions = crate::pdf_page_dimensions(doc);
     let telemetry = crate::production_telemetry_for_results(
         results,
@@ -2598,6 +2644,7 @@ fn log_production_telemetry(
         "metrics": telemetry,
     });
     info!("{}", payload);
+    telemetry
 }
 
 fn normalized_extraction_chars(results: &[ExtractionResult]) -> usize {
@@ -3039,3 +3086,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "processing_offset_tests.rs"]
+mod processing_offset_tests;

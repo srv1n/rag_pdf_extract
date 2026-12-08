@@ -20,7 +20,7 @@
 
 extern crate pom;
 
-use pom::char_class::{alpha, hex_digit, oct_digit, multispace};
+use pom::char_class::{hex_digit, oct_digit, multispace};
 use pom::Parser;
 use pom::parser::*;
 use pom::DataInput;
@@ -54,7 +54,10 @@ fn content_space() -> Parser<u8, ()> {
 }
 
 fn operator() -> Parser<u8, String> {
-    (is_a(alpha) | one_of(b"*'\"")).repeat(1..).convert(|v|String::from_utf8(v))
+    // PDF keywords can contain any regular character, including bare CMap names.
+    none_of(b" \t\n\r\0\x0C()<>[]{}/%")
+        .repeat(1..)
+        .convert(String::from_utf8)
 }
 
 fn oct_char() -> Parser<u8, u8> {
@@ -186,7 +189,7 @@ fn as_code(str: &[u8]) -> u32 {
 
 /// Return a mapping from character codes to Unicode character sequences expressed in UTF-16BE encoding.
 pub fn get_unicode_map(input: &[u8]) -> Result<HashMap<u32, Vec<u8>>, &'static str> {
-    let lexed = parse(&input).expect("failed to parse");
+    let lexed = parse(&input).map_err(|_| "failed to parse")?;
 
     let mut i = 0;
     let mut map = HashMap::new();
@@ -214,24 +217,24 @@ pub fn get_unicode_map(input: &[u8]) -> Result<HashMap<u32, Vec<u8>>, &'static s
                             let upper_code = if let &Value::LiteralString(ref s) = &lexed[i+1] { Ok(as_code(s)) } else { Err("beginbfrange exected hexstring") }?;
                             match &lexed[i+2] {
                                 &Value::LiteralString(ref start) => {
-                                    match start.len() {
-                                        4 => {
-                                            let val = as_code(start);
-                                            for c in lower_code..=upper_code {
-                                                let code = val + (c - lower_code);
-                                                map.insert(c, code.to_be_bytes().to_vec());
-                                            }
-                                        }
-                                        2 => {
-                                            let val: u16 = as_code(start) as u16;
-                                            for c in lower_code..=upper_code {
-                                                let code = val + (c - lower_code) as u16;
-                                                map.insert(c, code.to_be_bytes().to_vec());
-                                            }
-                                        }
-                                        _ => {
-                                            panic!("bad length of hexstring");
-                                        }
+                                    // PDF 32000-1 9.10.3: the destination is UTF-16BE and each code adds its
+                                    // offset to the last byte. Scanner and office producers also write a lone
+                                    // byte (<20>) or a ligature or surrogate pair (6 or 8 bytes); a lone byte is
+                                    // a code below U+0100. Any other length used to panic, which emptied every
+                                    // page that used the font (190 India Code State Acts read as empty text).
+                                    let mut dst = start.clone();
+                                    if dst.len() == 1 {
+                                        dst.insert(0, 0);
+                                    }
+                                    if dst.is_empty() {
+                                        return Err("beginbfrange empty destination");
+                                    }
+                                    let n = dst.len();
+                                    let base = u16::from_be_bytes([dst[n - 2], dst[n - 1]]);
+                                    for c in lower_code..=upper_code {
+                                        let mut code = dst.clone();
+                                        code[n - 2..].copy_from_slice(&base.wrapping_add((c - lower_code) as u16).to_be_bytes());
+                                        map.insert(c, code);
                                     }
                                 }
                                 &Value::Array(ref codes) => {
@@ -348,7 +351,18 @@ pub fn get_byte_mapping(input: &[u8]) -> Result<ByteMapping, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{get_unicode_map, parse};
+
+    #[test]
+    fn bfrange_destination_of_any_length() {
+        // A lone byte (scanner producers), the usual 2 bytes, and a 4-byte ligature destination.
+        let cmap = b"3 beginbfrange\n<01> <02> <20>\n<10> <11> <0041>\n<20> <21> <00660066>\nendbfrange\n";
+        let map = get_unicode_map(cmap).expect("odd destination lengths parse");
+        assert_eq!(map[&0x01], vec![0x00, 0x20]);
+        assert_eq!(map[&0x02], vec![0x00, 0x21]);
+        assert_eq!(map[&0x11], vec![0x00, 0x42]);
+        assert_eq!(map[&0x21], vec![0x00, 0x66, 0x00, 0x67]);
+    }
 
     fn do_parse(input: &[u8]) {
         let result = parse(input);

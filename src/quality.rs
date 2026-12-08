@@ -333,13 +333,10 @@ fn decode_quality_for_text(text: &str, suspicious_chunk_ratio: f64) -> DecodeQua
     }
 
     let ascii_alpha = text.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
-    let symbols = text
-        .chars()
-        .filter(|ch| !ch.is_alphanumeric() && !ch.is_whitespace())
-        .count();
+    let symbols = text.chars().filter(|ch| is_symbol(*ch)).count();
     let non_ascii_symbols = text
         .chars()
-        .filter(|ch| !ch.is_ascii() && !ch.is_alphanumeric() && !ch.is_whitespace())
+        .filter(|ch| !ch.is_ascii() && is_symbol(*ch) && !is_text_punctuation(*ch))
         .count();
     let mojibake_chars = text.chars().filter(|ch| is_mojibake_marker(*ch)).count();
 
@@ -364,6 +361,31 @@ fn decode_quality_for_text(text: &str, suspicious_chunk_ratio: f64) -> DecodeQua
         ascii_alpha_ratio,
         suspicious_chunk_ratio,
     }
+}
+
+/// Neither a letter, digit nor space. Combining marks (a Devanagari virama or nukta, a Tamil
+/// pulli) and the joiners Indic text puts inside words are part of a word, not symbols: counted
+/// as symbols, every clean Hindi, Tamil or Gujarati page read as a decode failure.
+fn is_symbol(ch: char) -> bool {
+    !ch.is_alphanumeric()
+        && !ch.is_whitespace()
+        && !unicode_normalization::char::is_combining_mark(ch)
+        && !matches!(ch, '\u{200c}' | '\u{200d}')
+}
+
+/// Punctuation that clean text outside ASCII uses: curly quotes, dashes and ellipses, the Devanagari
+/// danda, CJK and full-width stops and commas. Not a decode artifact, however dense (a Hindi Act ends
+/// every clause with a danda).
+fn is_text_punctuation(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2010..=0x2027 // dashes, quotes, bullet, ellipsis
+        | 0x2030..=0x205e // per mille, primes, guillemets
+        | 0x00a7 | 0x00ab | 0x00b6 | 0x00b7 | 0x00bb // section, pilcrow, middle dot, guillemets
+        | 0x0964 | 0x0965 // danda, double danda
+        | 0x0970 // Devanagari abbreviation sign
+        | 0x3000..=0x303f // CJK punctuation
+        | 0xff01..=0xff0f | 0xff1a..=0xff20 | 0xff3b..=0xff40 | 0xff5b..=0xff65 // full-width punctuation
+    )
 }
 
 fn looks_like_decode_garbled(text: &str) -> bool {
@@ -605,7 +627,10 @@ fn substitution_cipher_like(text: &str, script: &TextScriptProfile) -> bool {
     if script.latin_alpha < 64 || total_alpha == 0 || script.latin_alpha * 100 < total_alpha * 80 {
         return false;
     }
-    let words = ascii_words(text);
+    // All-capital words are abbreviations, not cipher: a law report's citation list
+    // ("(1998)9SCC514, 1999 AIR SCW 4846, LABLJ") has few vowels and no common words,
+    // yet it is clean text. Text from a broken font map comes out in mixed case.
+    let words = ascii_words_with_lowercase(text);
     if words.len() < 10 {
         return false;
     }
@@ -621,6 +646,13 @@ fn substitution_cipher_like(text: &str, script: &TextScriptProfile) -> bool {
         .filter(|ch| matches!(ch, 'a' | 'e' | 'i' | 'o' | 'u'))
         .count();
     common_ratio <= 0.06 && ratio(vowels, letters) <= 0.28
+}
+
+fn ascii_words_with_lowercase(text: &str) -> Vec<String> {
+    text.split(|ch: char| !ch.is_ascii_alphabetic())
+        .filter(|word| word.len() >= 2 && word.chars().any(|ch| ch.is_ascii_lowercase()))
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 fn ascii_words(text: &str) -> Vec<String> {
@@ -771,6 +803,34 @@ mod tests {
     }
 
     #[test]
+    fn law_report_citation_list_is_not_cipher() {
+        // Indian Kanoon's header on a one-page order; alone in its chunk it failed the parse.
+        let header = "Equivalent citations: (1999)1CALLT81(SC), [1999(81)FLR348], JT1998(8)SC422, \
+            (1998)9SCC514, AIRONLINE 1996 SC 256, 1998 (9) SCC 514, 1999 AIR SCW 4846, (1998) 1 LAB LN 350, \
+            1998 SCC (L&S) 1242, (1999) 3 LAB LJ 54, (1999) 1 CAL LT 81, (1999) 1 SCT 536, (1998) 8 JT 422, \
+            (1998) 7 SERVLR 603, (1999) 1 LABLJ 254, (1999) 81 FACLR 303, (1999) 1 LAB LN 18";
+        let quality = assess_text_quality(header);
+
+        assert!(!quality
+            .findings
+            .iter()
+            .any(|f| f.signal == TextQualitySignal::SubstitutionCipherLike));
+    }
+
+    #[test]
+    fn mixed_case_cipher_is_still_flagged() {
+        let cipher =
+            "Tkh Prsdng Ftcr Lbqr Crt Hld Thtz Mplvy Wsnt Ntld Bckwgs Strc Prtn Rdr Trbnl \
+            Grmn Hgh Crt Mnt Dpstd Pllnt Pyrsnt Rdrs Shll Rtrnd Pplnt Dspsd Crdngly Cssts";
+        let quality = assess_text_quality(cipher);
+
+        assert!(quality
+            .findings
+            .iter()
+            .any(|f| f.signal == TextQualitySignal::SubstitutionCipherLike));
+    }
+
+    #[test]
     fn symbol_mojibake_has_low_decode_confidence() {
         let quality = assess_decode_quality("ˆ˙ˇ˝˙˛˜˚ !˜\"ˆ#ˇ *,˝˝+. 56 # #,1,5,. ˙˚1 ˜ !ˆ ˙˛");
 
@@ -812,6 +872,45 @@ mod tests {
 
         let (status, _) = decide_quality(20_000, 10, 0.0, 0.20, decode.confidence, 1.0);
         assert_eq!(status, ParseQualityStatus::LikelyGarbled);
+    }
+
+    #[test]
+    fn clean_indic_text_is_not_a_decode_failure() {
+        // A Madhya Pradesh Act in Hindi and a Tamil Nadu Act (Tesseract and the State's own
+        // text layer): 1,203 of 1,674 OCR'd State Acts were refused as garbled before.
+        for text in [
+            "मध्यप्रदेश राज्य की आकस्मिकता निधि की स्थापना करने तथा उसे बनाये रखने के लिये व्यवस्था करने के हेतु अधिनियम। \
+             भारत गणराज्य के सातवें वर्ष में मध्यप्रदेश विधान मण्डल द्वारा निम्नलिखित रूप में यह अधिनियमित हो :—",
+            "1999ஆம்\u{200c} ஆண்டு தமிழ்நாடு வழக்குரைஞர்\u{200c} எழுத்தர்களின்\u{200c} நலநிதிச்\u{200c} சட்டம்\u{200c} \
+             (தமிழ்நாடு சட்ட எண்\u{200c} 25/1999) அக்டோபர்\u{200c} 31 அன்று இருந்தவாறு",
+        ] {
+            let quality = assess_text_quality(text);
+            assert!(!quality.suspected_garbled_text(), "{:?}", quality.findings);
+            assert!(!decode_quality_is_suspicious(&quality.decode), "{:?}", quality.decode);
+        }
+    }
+
+    #[test]
+    fn dense_text_punctuation_is_not_a_decode_failure() {
+        // Short clauses, each closed by a danda or wrapped in curly quotes: one chunk of a Hindi Act,
+        // a Chinese judgment and an English one.
+        for text in [
+            "धारा १। परिभाषा। इस अधिनियम में। राज्य सरकार। अधिसूचना द्वारा। नियम बनायेगी॥ ",
+            "本院认为，原审判决认定事实清楚。适用法律正确，“驳回上诉”。维持原判。",
+            "“Held,” said the Court — “the appeal fails…” ‘Costs’ follow; § 12 applies.",
+        ] {
+            let quality = assess_text_quality(&text.repeat(4));
+            assert!(
+                !quality.suspected_garbled_text(),
+                "{text}: {:?}",
+                quality.findings
+            );
+            assert!(
+                !decode_quality_is_suspicious(&quality.decode),
+                "{text}: {:?}",
+                quality.decode
+            );
+        }
     }
 
     #[test]

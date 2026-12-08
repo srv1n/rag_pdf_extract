@@ -46,6 +46,11 @@ mod encodings;
 mod chunk_accumulator;
 pub mod classifier;
 mod cmap;
+mod content_comments;
+mod stream_budgets;
+mod trailer_repair;
+use stream_budgets::{accounted_stream_bytes, bounded_flate_decode};
+use stream_budgets::validate_document_budgets;
 pub mod document;
 mod form;
 pub mod founder_regression;
@@ -71,8 +76,8 @@ use ocrs::apply_transform_to_image;
 // Re-export document processing types and functions
 pub use document::{
     calculate_heading_thresholds, calculate_mode, output_doc, output_doc_new_schema, parse_pdf,
-    DocumentStats, FontStats, HeaderFooterDetector, HeaderFooterPattern, HeaderFooterType,
-    PageBand, PageOccurrence, TextLevel,
+    parse_pdf_with_report, DocumentStats, FontStats, HeaderFooterDetector, HeaderFooterPattern,
+    HeaderFooterType, PageBand, PageOccurrence, TextLevel,
 };
 
 // Re-export LAParams configuration
@@ -207,6 +212,11 @@ pub struct OcrImageTelemetrySnapshot {
     pub images_skipped: usize,
     pub images_with_text: usize,
     pub text_chars_emitted: usize,
+    /// Invoked resources that were missing, unresolvable, or not streams.
+    #[serde(default)]
+    pub skipped_xobject_invocations: usize,
+    #[serde(default)]
+    pub skipped_xobject_pages: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +226,7 @@ pub(crate) struct OcrImageTelemetry {
     images_skipped: AtomicUsize,
     images_with_text: AtomicUsize,
     text_chars_emitted: AtomicUsize,
+    skipped_xobjects: Mutex<std::collections::BTreeMap<u32, usize>>,
 }
 
 impl OcrImageTelemetry {
@@ -236,13 +247,33 @@ impl OcrImageTelemetry {
         self.text_chars_emitted.fetch_add(chars, Ordering::Relaxed);
     }
 
+    pub(crate) fn xobject_skipped(&self, page: u32) {
+        *self
+            .skipped_xobjects
+            .lock()
+            .unwrap()
+            .entry(page)
+            .or_default() += 1;
+    }
+
+    pub(crate) fn take_skipped_xobjects(&self) -> std::collections::BTreeMap<u32, usize> {
+        std::mem::take(&mut *self.skipped_xobjects.lock().unwrap())
+    }
+
+    pub(crate) fn restore_skipped_xobjects(&self, counts: std::collections::BTreeMap<u32, usize>) {
+        *self.skipped_xobjects.lock().unwrap() = counts;
+    }
+
     pub(crate) fn snapshot(&self) -> OcrImageTelemetrySnapshot {
+        let skipped = self.skipped_xobjects.lock().unwrap();
         OcrImageTelemetrySnapshot {
             images_seen: self.images_seen.load(Ordering::Relaxed),
             images_converted: self.images_converted.load(Ordering::Relaxed),
             images_skipped: self.images_skipped.load(Ordering::Relaxed),
             images_with_text: self.images_with_text.load(Ordering::Relaxed),
             text_chars_emitted: self.text_chars_emitted.load(Ordering::Relaxed),
+            skipped_xobject_invocations: skipped.values().sum(),
+            skipped_xobject_pages: skipped.keys().copied().collect(),
         }
     }
 }
@@ -285,6 +316,19 @@ pub struct ProductionTelemetry {
     pub ocr_images_skipped: usize,
     pub ocr_images_with_text: usize,
     pub ocr_text_chars_emitted: usize,
+    /// Missing, unresolvable, or non-stream XObject invocations in the selected parse pass.
+    #[serde(default)]
+    pub skipped_xobject_invocations: usize,
+    /// Sorted, unique page numbers containing skipped XObject invocations.
+    #[serde(default)]
+    pub skipped_xobject_pages: Vec<u32>,
+}
+
+/// Extracted chunks and diagnostics from the selected parse pass.
+#[derive(Debug)]
+pub struct PdfParseReport {
+    pub results: Vec<ExtractionResult>,
+    pub telemetry: ProductionTelemetry,
 }
 
 impl ExtractionStats {
@@ -1259,6 +1303,25 @@ fn encoding_to_unicode_table(name: &[u8]) -> Vec<u16> {
     has a built-in encoding. Under some circumstances, the encoding can be altered by means
     described in Section 5.5.5, "Character Encoding."
 */
+/// Whether a Type1C font's built-in encoding decides what its character codes mean.
+/// An encoding named in the font dictionary wins over the built-in one. A predefined
+/// built-in is a code-to-glyph-name table that cannot be paired with the charset by
+/// position: doing so turned every letter of a MacRoman book into another glyph.
+fn type1c_builtin_encoding_applies(
+    doc: &Document,
+    font_encoding: Option<&Object>,
+    builtin_is_predefined: bool,
+) -> bool {
+    let font_names_encoding = match font_encoding {
+        Some(Object::Name(_)) => true,
+        Some(Object::Dictionary(encoding)) => {
+            maybe_get_name(doc, encoding, b"BaseEncoding").is_some()
+        }
+        _ => false,
+    };
+    !font_names_encoding && !builtin_is_predefined
+}
+
 impl<'a> PdfSimpleFont<'a> {
     fn new(doc: &'a Document, font: &'a Dictionary) -> PdfSimpleFont<'a> {
         let base_name = get_name_string(doc, font, b"BaseFont");
@@ -1311,7 +1374,17 @@ impl<'a> PdfSimpleFont<'a> {
                     if subtype == "Type1C" {
                         let bytes = get_contents(s);
                         match cff_parser::Table::parse(&bytes) {
-                            Some(table) => {
+                            Some(table)
+                                if type1c_builtin_encoding_applies(
+                                    doc,
+                                    encoding,
+                                    matches!(
+                                        table.encoding.kind,
+                                        cff_parser::EncodingKind::Standard
+                                            | cff_parser::EncodingKind::Expert
+                                    ),
+                                ) =>
+                            {
                                 let charset = table.charset.get_table();
                                 let encoding = table.encoding.get_table();
                                 let mut mapping = HashMap::new();
@@ -1344,6 +1417,7 @@ impl<'a> PdfSimpleFont<'a> {
                                     embedded_unicode_map = Some(mapping);
                                 }
                             }
+                            Some(_) => {}
                             None => {
                                 warn!("failed to parse embedded Type1C font {}", base_name);
                             }
@@ -1769,12 +1843,12 @@ impl<'a> PdfFont for PdfSimpleFont<'a> {
                     );
                     // some pdf's like http://arxiv.org/pdf/2312.00064v1 are missing entries in their unicode map but do have
                     // entries in the encoding.
-                    let encoding = self
+                    // A code missing from both maps reads as nothing; it used to panic and empty the page.
+                    let s = self
                         .encoding
                         .as_ref()
-                        .map(|x| &x[..])
-                        .expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
+                        .map(|encoding| to_utf8(&encoding[..], &slice))
+                        .unwrap_or_default();
                     trace!("falling back to encoding {} -> {:?}", char, s);
                     s
                 }
@@ -1841,12 +1915,11 @@ impl<'a> PdfFont for PdfType3Font<'a> {
                         &format!("{}:missing-type3:{}", font_key, char),
                         &format!("char={} font={:?}", char, self.font),
                     );
-                    let encoding = self
+                    let s = self
                         .encoding
                         .as_ref()
-                        .map(|x| &x[..])
-                        .expect("missing unicode map and encoding");
-                    let s = to_utf8(encoding, &slice);
+                        .map(|encoding| to_utf8(&encoding[..], &slice))
+                        .unwrap_or_default();
                     trace!("falling back to type3 encoding {} -> {:?}", char, s);
                     s
                 }
@@ -1884,56 +1957,52 @@ struct PdfCIDFont<'a> {
     default_width: Option<f64>, // only used for CID fonts and we should probably brake out the different font types
 }
 
+/// A font's ToUnicode map. A map that cannot be read is dropped with a warning, so the font
+/// decodes through its encoding: a broken map used to panic, and every page using the font
+/// read as empty (India Code State Acts from OmniPage and Acrobat Distiller).
 fn get_unicode_map<'a>(doc: &'a Document, font: &'a Dictionary) -> Option<HashMap<u32, String>> {
     let to_unicode = maybe_get_obj(doc, font, b"ToUnicode");
     dlog!("ToUnicode: {:?}", to_unicode);
-    let mut unicode_map = None;
     match to_unicode {
         Some(&Object::Stream(ref stream)) => {
             let contents = get_contents(stream);
-            dlog!("Stream: {}", String::from_utf8(contents.clone()).unwrap());
-
-            let cmap = crate::cmap::get_unicode_map(&contents).unwrap();
+            let cmap = match crate::cmap::get_unicode_map(&contents) {
+                Ok(cmap) => cmap,
+                Err(e) => {
+                    warn!("ignoring unreadable ToUnicode map: {e}");
+                    return None;
+                }
+            };
             let mut unicode = HashMap::new();
             // "It must use the beginbfchar, endbfchar, beginbfrange, and endbfrange operators to
             // define the mapping from character codes to Unicode character sequences expressed in
             // UTF-16BE encoding."
             for (&k, v) in cmap.iter() {
-                let mut be: Vec<u16> = Vec::new();
-                let mut i = 0;
-                assert!(v.len() % 2 == 0);
-                while i < v.len() {
-                    be.push(((v[i] as u16) << 8) | v[i + 1] as u16);
-                    i += 2;
+                if v.len() % 2 != 0 {
+                    continue;
                 }
-                match &be[..] {
-                    [0xd800..=0xdfff] => {
-                        // this range is not specified as not being encoded
-                        // we ignore them so we don't an error from from_utt16
-                        continue;
-                    }
-                    _ => {}
+                let be: Vec<u16> = v.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+                // A lone surrogate is not text; String::from_utf16 rejects it.
+                if let Ok(s) = String::from_utf16(&be) {
+                    unicode.insert(k, s);
                 }
-                let s = String::from_utf16(&be).unwrap();
-
-                unicode.insert(k, s);
             }
-            unicode_map = Some(unicode);
-
-            dlog!("map: {:?}", unicode_map);
+            dlog!("map: {:?}", unicode);
+            Some(unicode)
         }
-        None => {}
+        None => None,
         Some(&Object::Name(ref name)) => {
             let name = pdf_to_utf8(name);
             if name != "Identity-H" && name != "Identity-V" {
-                todo!("unsupported ToUnicode name: {:?}", name);
+                warn!("ignoring unsupported ToUnicode name: {:?}", name);
             }
+            None
         }
-        _ => {
-            panic!("unsupported cmap {:?}", to_unicode)
+        Some(other) => {
+            warn!("ignoring unsupported ToUnicode object: {:?}", other.type_name());
+            None
         }
     }
-    unicode_map
 }
 
 impl<'a> PdfCIDFont<'a> {
@@ -2270,6 +2339,11 @@ impl Function {
                 let n = get::<f64>(doc, dict, b"N");
                 Function::Type2(Type2Func { c0, c1, n })
             }
+            // Stitching (3) and PostScript calculator (4) functions only map colours; a tint
+            // transform is kept, never evaluated, so the page's text must not be lost to it
+            // (Supreme Court Reports PDFs, 2019: every page panicked and only ~2% of text survived).
+            3 => Function::Type3,
+            4 => Function::Type4,
             _ => {
                 panic!("unhandled function type {}", function_type)
             }
@@ -3173,8 +3247,9 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                                         AlternateColorSpace::ICCBased(get_contents(stream))
                                     }
                                     "CalGray" => {
-                                        let dict =
-                                            cs[1].as_dict().expect("second arg must be a dict");
+                                        let dict = maybe_deref(doc, &cs[1])
+                                            .as_dict()
+                                            .expect("second arg must be a dict");
                                         AlternateColorSpace::CalGray(CalGray {
                                             white_point: get(&doc, dict, b"WhitePoint"),
                                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3182,8 +3257,9 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                                         })
                                     }
                                     "CalRGB" => {
-                                        let dict =
-                                            cs[1].as_dict().expect("second arg must be a dict");
+                                        let dict = maybe_deref(doc, &cs[1])
+                                            .as_dict()
+                                            .expect("second arg must be a dict");
                                         AlternateColorSpace::CalRGB(CalRGB {
                                             white_point: get(&doc, dict, b"WhitePoint"),
                                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3192,8 +3268,9 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                                         })
                                     }
                                     "Lab" => {
-                                        let dict =
-                                            cs[1].as_dict().expect("second arg must be a dict");
+                                        let dict = maybe_deref(doc, &cs[1])
+                                            .as_dict()
+                                            .expect("second arg must be a dict");
                                         AlternateColorSpace::Lab(Lab {
                                             white_point: get(&doc, dict, b"WhitePoint"),
                                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3221,7 +3298,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         ColorSpace::ICCBased(get_contents(stream))
                     }
                     "CalGray" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::CalGray(CalGray {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3229,7 +3306,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         })
                     }
                     "CalRGB" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::CalRGB(CalRGB {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3238,7 +3315,7 @@ fn make_colorspace<'a>(doc: &'a Document, name: &[u8], resources: &'a Dictionary
                         })
                     }
                     "Lab" => {
-                        let dict = cs[1].as_dict().expect("second arg must be a dict");
+                        let dict = maybe_deref(doc, &cs[1]).as_dict().expect("second arg must be a dict");
                         ColorSpace::Lab(Lab {
                             white_point: get(&doc, dict, b"WhitePoint"),
                             black_point: get(&doc, dict, b"BackPoint"),
@@ -3677,7 +3754,9 @@ impl<'a> Processor<'a> {
         rendering_mode: i32,
         page_stats: Option<PageTextLayerStats>,
     ) -> bool {
-        TextVisibilityPolicy::default()
+        static POLICY: std::sync::LazyLock<TextVisibilityPolicy> =
+            std::sync::LazyLock::new(TextVisibilityPolicy::default);
+        POLICY
             .decide(TextVisibilityInput {
                 transform,
                 font_size,
@@ -3823,7 +3902,7 @@ impl<'a> Processor<'a> {
         let mut page_char_counter = 0usize; // Track character position in page
         let mut current_segment_start = 0usize; // Start position of current segment
 
-        let content = match Content::decode(&content) {
+        let content = match content_comments::decode(&content) {
             Ok(content) => content,
             Err(e) => {
                 warn!(
@@ -4126,7 +4205,7 @@ impl<'a> Processor<'a> {
 
                                         let char = font.decode_char(c);
 
-                                        let text_trm = gs.ctm.post_transform(&gs.ts.tm);
+                                        let text_trm = gs.ts.tm.post_transform(&gs.ctm);
                                         let device_trm = text_trm.post_transform(&flip_ctm);
                                         let (x, y) = (device_trm.m31, device_trm.m32);
                                         let transformed_font_size_vec = text_trm.transform_vector(
@@ -4350,7 +4429,7 @@ impl<'a> Processor<'a> {
 
                             let char = font.decode_char(c);
 
-                            let text_trm = gs.ctm.post_transform(&gs.ts.tm);
+                            let text_trm = gs.ts.tm.post_transform(&gs.ctm);
                             let device_trm = text_trm.post_transform(&flip_ctm);
                             let (x, y) = (device_trm.m31, device_trm.m32);
                             let transformed_font_size_vec =
@@ -4615,7 +4694,7 @@ impl<'a> Processor<'a> {
 
                             let ch = font.decode_char(c);
 
-                            let text_trm = gs.ctm.post_transform(&ts.tm);
+                            let text_trm = ts.tm.post_transform(&gs.ctm);
                             let device_trm = text_trm.post_transform(&flip_ctm);
                             let (x, y) = (device_trm.m31, device_trm.m32);
                             let transformed_font_size_vec =
@@ -4726,7 +4805,7 @@ impl<'a> Processor<'a> {
 
                                 let ch = font.decode_char(c);
 
-                                let text_trm = gs.ctm.post_transform(&ts.tm);
+                                let text_trm = ts.tm.post_transform(&gs.ctm);
                                 let device_trm = text_trm.post_transform(&flip_ctm);
                                 let (x, y) = (device_trm.m31, device_trm.m32);
                                 let transformed_font_size_vec =
@@ -4908,7 +4987,6 @@ impl<'a> Processor<'a> {
                     mc_stack.pop();
                 }
                 "Do" => {
-                    let xobject: &Dictionary = get(&doc, resources, b"XObject");
                     let Some(name) = operation
                         .operands
                         .first()
@@ -4917,7 +4995,26 @@ impl<'a> Processor<'a> {
                         warn!("Skipping malformed Do operator on page {}", page_num);
                         continue;
                     };
-                    let xf: &Stream = get(&doc, xobject, name);
+                    let xf = doc
+                        .get_dict_in_dict(resources, b"XObject")
+                        .and_then(|objects| objects.get(name))
+                        .and_then(|object| doc.dereference(object))
+                        .and_then(|(_, object)| object.as_stream());
+                    let xf = match xf {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            if let Some(telemetry) = ocr_telemetry {
+                                telemetry.xobject_skipped(page_num);
+                            }
+                            warn!(
+                                "Skipping XObject {} on page {}: {}",
+                                String::from_utf8_lossy(name),
+                                page_num,
+                                error
+                            );
+                            continue;
+                        }
+                    };
 
                     // Only process XObject if OCR handler is available
                     if ocr_route {
@@ -5023,8 +5120,9 @@ impl<'a> Processor<'a> {
                                     Transform::identity()
                                 };
 
-                                let child_name = xobject
-                                    .get(name)
+                                let child_name = doc
+                                    .get_dict_in_dict(resources, b"XObject")
+                                    .and_then(|objects| objects.get(name))
                                     .ok()
                                     .and_then(|obj| match obj {
                                         Object::Reference(id) => Some(format!("{id:?}")),
@@ -5403,7 +5501,9 @@ impl<'a> Processor<'a> {
                     }
                     let font_name = font_counts
                         .into_iter()
-                        .max_by_key(|(_, count)| *count)
+                        .max_by(|(font_a, count_a), (font_b, count_b)| {
+                            (count_a, font_a).cmp(&(count_b, font_b))
+                        })
                         .map(|(font, _)| font)
                         .unwrap_or_default();
                     let font_size = line
@@ -6401,6 +6501,9 @@ impl<'a> SVGOutput<'a> {
 }
 
 #[cfg(test)]
+mod content_ext_compaction_tests;
+
+#[cfg(test)]
 mod reconstruction_tests {
     use super::{
         create_content_core_with_identity, create_content_ext_with_spans,
@@ -7254,6 +7357,7 @@ pub struct ChunkLocation {
 pub enum RepairKind {
     HeaderGarbageStripped,
     TruncatedEofRepaired,
+    MissingTrailerSizeRepaired,
 }
 
 /// A password whose secret value is never exposed by formatting.
@@ -7334,21 +7438,6 @@ impl std::fmt::Debug for ExtractionOptions {
     }
 }
 
-impl Default for ExtractionOptions {
-    fn default() -> Self {
-        Self {
-            emit_output_spans: false,
-            max_pages: Some(10_000),
-            max_objects: Some(1_000_000),
-            max_recursion_depth: Some(8),
-            max_decompressed_stream_bytes: Some(128 * 1024 * 1024),
-            max_output_bytes: Some(128 * 1024 * 1024),
-            password: None,
-            enable_repairs: true,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PagePosition {
     pub page: u32,
@@ -7368,388 +7457,6 @@ pub struct ExtractionResult {
 pub(crate) struct LoadedPdf {
     pub document: Document,
     pub repairs: Vec<RepairKind>,
-}
-
-fn decompression_limit_error(limit: usize, observed: Option<usize>) -> OutputError {
-    OutputError::resource_limit(ResourceLimitKind::DecompressedStreamBytes, limit, observed)
-}
-
-fn bounded_decompressed_content(
-    stream: &Stream,
-    remaining: usize,
-    image_limit: usize,
-) -> Result<Vec<u8>, OutputError> {
-    // Image XObjects are decoded one at a time, so charging every raw bitmap
-    // cumulatively rejects ordinary scanned volumes. Enforce the configured
-    // limit against each image's decoded working size, then charge its stored
-    // bytes to the cumulative document budget.
-    if stream
-        .dict
-        .get(b"Subtype")
-        .ok()
-        .and_then(|value| value.as_name().ok())
-        == Some(b"Image".as_slice())
-    {
-        let width = stream
-            .dict
-            .get(b"Width")
-            .ok()
-            .and_then(|value| value.as_i64().ok())
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(usize::MAX);
-        let height = stream
-            .dict
-            .get(b"Height")
-            .ok()
-            .and_then(|value| value.as_i64().ok())
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(usize::MAX);
-        let bits_per_component = stream
-            .dict
-            .get(b"BitsPerComponent")
-            .ok()
-            .and_then(|value| value.as_i64().ok())
-            .and_then(|value| usize::try_from(value).ok())
-            .unwrap_or(8);
-        let color_space_name = stream.dict.get(b"ColorSpace").ok().and_then(|value| {
-            value.as_name().ok().or_else(|| {
-                value
-                    .as_array()
-                    .ok()
-                    .and_then(|values| values.first())
-                    .and_then(|value| value.as_name().ok())
-            })
-        });
-        let components = match color_space_name {
-            Some(b"DeviceGray") | Some(b"Indexed") => 1,
-            Some(b"DeviceRGB") => 3,
-            Some(b"DeviceCMYK") => 4,
-            _ => 4,
-        };
-        let predictor = stream
-            .dict
-            .get(b"DecodeParms")
-            .ok()
-            .and_then(|value| value.as_dict().ok())
-            .and_then(|params| params.get(b"Predictor").ok())
-            .and_then(|value| value.as_i64().ok())
-            .is_some_and(|value| (10..=15).contains(&value));
-        let working_set_bytes = image_memory_bounds(
-            width,
-            height,
-            components,
-            bits_per_component,
-            predictor,
-            stream.content.len(),
-        )
-        .map(|bounds| bounds.working_set_bytes)
-        .unwrap_or(usize::MAX);
-        if working_set_bytes > image_limit {
-            return Err(decompression_limit_error(
-                image_limit,
-                Some(working_set_bytes),
-            ));
-        }
-        if stream.content.len() > remaining {
-            return Err(decompression_limit_error(
-                remaining,
-                Some(stream.content.len()),
-            ));
-        }
-        return Ok(stream.content.clone());
-    }
-
-    let filters = match stream.filters() {
-        Ok(filters) if !filters.is_empty() => filters,
-        _ => {
-            if stream.content.len() > remaining {
-                return Err(decompression_limit_error(
-                    remaining,
-                    Some(stream.content.len()),
-                ));
-            }
-            return Ok(stream.content.clone());
-        }
-    };
-
-    let mut input = stream.content.clone();
-    for filter in filters {
-        let output = match filter {
-            b"FlateDecode" => bounded_flate_decode(&input, remaining)?,
-            b"LZWDecode" => bounded_lzw_decode(stream, &input, remaining)?,
-            b"ASCII85Decode" => bounded_ascii85_decode(&input, remaining)?,
-            _ => {
-                // Image codecs such as DCT/JPX are intentionally opaque to
-                // text extraction and are not inflated by lopdf's content
-                // decoder. Bound their stored bytes without rejecting every
-                // ordinary JPEG-backed PDF. All filters that this crate (or
-                // lopdf) can inflate are handled above with bounded decoders.
-                if input.len() > remaining {
-                    return Err(decompression_limit_error(remaining, Some(input.len())));
-                }
-                input.clone()
-            }
-        };
-        input = output;
-    }
-    Ok(input)
-}
-
-fn bounded_flate_decode(input: &[u8], limit: usize) -> Result<Vec<u8>, OutputError> {
-    fn read_bounded<R: std::io::Read>(mut reader: R, limit: usize) -> Result<Vec<u8>, bool> {
-        let mut output = Vec::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            let read = reader.read(&mut buffer).map_err(|_| false)?;
-            if read == 0 {
-                return Ok(output);
-            }
-            if output.len().saturating_add(read) > limit {
-                return Err(true);
-            }
-            output.extend_from_slice(&buffer[..read]);
-        }
-    }
-
-    let zlib = flate2::read::ZlibDecoder::new(std::io::Cursor::new(input));
-    match read_bounded(zlib, limit) {
-        Ok(output) => Ok(output),
-        Err(true) => Err(decompression_limit_error(
-            limit,
-            Some(limit.saturating_add(1)),
-        )),
-        Err(false) => {
-            // Match lopdf's raw-deflate compatibility fallback without ever
-            // allowing the fallback decoder to allocate beyond the budget.
-            if input.len() > 2 {
-                let raw = flate2::read::DeflateDecoder::new(std::io::Cursor::new(&input[2..]));
-                match read_bounded(raw, limit) {
-                    Ok(output) => Ok(output),
-                    Err(true) => Err(decompression_limit_error(
-                        limit,
-                        Some(limit.saturating_add(1)),
-                    )),
-                    Err(false) => {
-                        if input.len() > limit {
-                            Err(decompression_limit_error(limit, Some(input.len())))
-                        } else {
-                            Ok(input.to_vec())
-                        }
-                    }
-                }
-            } else if input.len() > limit {
-                Err(decompression_limit_error(limit, Some(input.len())))
-            } else {
-                Ok(input.to_vec())
-            }
-        }
-    }
-}
-
-fn bounded_ascii85_decode(input: &[u8], limit: usize) -> Result<Vec<u8>, OutputError> {
-    let mut output = Vec::new();
-    let mut group = [0u8; 5];
-    let mut group_len = 0usize;
-    let flush = |group: &[u8; 5], count: usize, output: &mut Vec<u8>| {
-        let mut value = 0u32;
-        for digit in group.iter().take(5) {
-            value = value
-                .saturating_mul(85)
-                .saturating_add((*digit - b'!') as u32);
-        }
-        let bytes = value.to_be_bytes();
-        let count = if count == 5 {
-            4
-        } else {
-            count.saturating_sub(1)
-        };
-        output.extend_from_slice(&bytes[..count]);
-    };
-
-    let mut index = 0usize;
-    while index < input.len() {
-        let byte = input[index];
-        index += 1;
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'~' && input.get(index) == Some(&b'>') {
-            break;
-        }
-        if byte == b'z' {
-            if group_len != 0 {
-                break;
-            }
-            if output.len().saturating_add(4) > limit {
-                return Err(decompression_limit_error(
-                    limit,
-                    Some(limit.saturating_add(1)),
-                ));
-            }
-            output.extend_from_slice(&[0; 4]);
-            continue;
-        }
-        if !(b'!'..=b'u').contains(&byte) {
-            break;
-        }
-        group[group_len] = byte;
-        group_len += 1;
-        if group_len == 5 {
-            if output.len().saturating_add(4) > limit {
-                return Err(decompression_limit_error(
-                    limit,
-                    Some(limit.saturating_add(1)),
-                ));
-            }
-            flush(&group, group_len, &mut output);
-            group_len = 0;
-        }
-    }
-    if group_len > 0 {
-        for digit in group.iter_mut().skip(group_len) {
-            *digit = b'u';
-        }
-        let decoded_len = group_len.saturating_sub(1);
-        if output.len().saturating_add(decoded_len) > limit {
-            return Err(decompression_limit_error(
-                limit,
-                Some(limit.saturating_add(1)),
-            ));
-        }
-        flush(&group, group_len, &mut output);
-    }
-    Ok(output)
-}
-
-struct BudgetWriter {
-    output: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl std::io::Write for BudgetWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.output.len().saturating_add(bytes.len()) > self.limit {
-            self.exceeded = true;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "decompression budget exceeded",
-            ));
-        }
-        self.output.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn bounded_lzw_decode(stream: &Stream, input: &[u8], limit: usize) -> Result<Vec<u8>, OutputError> {
-    let early_change = stream
-        .dict
-        .get(b"DecodeParms")
-        .ok()
-        .and_then(|object| object.as_dict().ok())
-        .and_then(|params| params.get(b"EarlyChange").ok())
-        .and_then(|object| object.as_i64().ok())
-        .map(|value| value != 0)
-        .unwrap_or(true);
-    let mut decoder = if early_change {
-        weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
-    } else {
-        weezl::decode::Decoder::new(weezl::BitOrder::Msb, 8)
-    };
-    let mut writer = BudgetWriter {
-        output: Vec::new(),
-        limit,
-        exceeded: false,
-    };
-    let _ = decoder.into_stream(&mut writer).decode_all(input);
-    if writer.exceeded {
-        Err(decompression_limit_error(
-            limit,
-            Some(limit.saturating_add(1)),
-        ))
-    } else {
-        Ok(writer.output)
-    }
-}
-
-pub(crate) fn validate_document_budgets(
-    document: &Document,
-    options: &ExtractionOptions,
-) -> Result<(), OutputError> {
-    if let Some(limit) = options.max_pages {
-        let pages = document.get_pages().len();
-        if pages > limit {
-            return Err(OutputError::resource_limit(
-                ResourceLimitKind::Pages,
-                limit,
-                Some(pages),
-            ));
-        }
-    }
-    if let Some(limit) = options.max_objects {
-        let indexed_objects = document
-            .reference_table
-            .entries
-            .values()
-            .filter(|entry| {
-                matches!(
-                    entry,
-                    lopdf::xref::XrefEntry::Normal { .. }
-                        | lopdf::xref::XrefEntry::Compressed { .. }
-                )
-            })
-            .count();
-        let objects = indexed_objects.max(document.objects.len());
-        if objects > limit {
-            return Err(OutputError::resource_limit(
-                ResourceLimitKind::Objects,
-                limit,
-                Some(objects),
-            ));
-        }
-    }
-    if let Some(limit) = options.max_decompressed_stream_bytes {
-        accounted_stream_bytes(document, limit)?;
-    }
-    Ok(())
-}
-
-fn accounted_stream_bytes(document: &Document, limit: usize) -> Result<usize, OutputError> {
-    let mut total = 0usize;
-    for object in document.objects.values() {
-        let Object::Stream(stream) = object else {
-            continue;
-        };
-        let remaining = limit.saturating_sub(total);
-        let decompressed = match bounded_decompressed_content(stream, remaining, limit) {
-            Ok(decompressed) => decompressed,
-            Err(OutputError::ResourceLimit {
-                kind: ResourceLimitKind::DecompressedStreamBytes,
-                observed,
-                ..
-            }) => {
-                return Err(OutputError::resource_limit(
-                    ResourceLimitKind::DecompressedStreamBytes,
-                    limit,
-                    observed.map(|value| total.saturating_add(value)),
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-        total = total.saturating_add(decompressed.len());
-        if total > limit {
-            return Err(OutputError::resource_limit(
-                ResourceLimitKind::DecompressedStreamBytes,
-                limit,
-                Some(total),
-            ));
-        }
-    }
-    Ok(total)
 }
 
 /// Resource usage charged to the decompressed-stream budget during preflight.
@@ -7983,6 +7690,12 @@ pub(crate) fn load_pdf_from_mem(
                 append_missing_eof(&mut repaired);
                 repairs.push(RepairKind::TruncatedEofRepaired);
             }
+            if matches!(&first_error, OutputError::InvalidStructure { message, .. } if message == "invalid file trailer") {
+                if let Some(with_size) = trailer_repair::restore_missing_size(&repaired) {
+                    repaired = with_size;
+                    repairs.push(RepairKind::MissingTrailerSizeRepaired);
+                }
+            }
             if repairs.is_empty() {
                 Err(first_error)
             } else {
@@ -7994,6 +7707,13 @@ pub(crate) fn load_pdf_from_mem(
                         validate_document_budgets(&document, options)
                             .map_err(|error| error.with_repair_attempted(true))?;
                         Ok(LoadedPdf { document, repairs })
+                    }
+                    Err(error @ OutputError::Encrypted { .. })
+                        if repairs.contains(&RepairKind::MissingTrailerSizeRepaired) =>
+                    {
+                        Err(error
+                            .with_estimated_pages(estimated_pages)
+                            .with_repair_attempted(true))
                     }
                     Err(_) => {
                         // Preserve the semantic error from the original
@@ -8327,7 +8047,9 @@ pub fn create_content_ext_with_spans(
     }
 
     let compacted_spans = located_text.map(|located| {
-        if located.spans.is_empty() {
+        // Detailed spans are not serialized in the default mode.
+        // Keep chunk_locations below based on the original spans in both modes.
+        if !options.emit_output_spans || located.spans.is_empty() {
             Vec::new()
         } else {
             crate::document::compact_output_spans(&located.spans)
@@ -8631,6 +8353,8 @@ pub fn production_telemetry_for_results(
         ocr_images_skipped: ocr.images_skipped,
         ocr_images_with_text: ocr.images_with_text,
         ocr_text_chars_emitted: ocr.text_chars_emitted,
+        skipped_xobject_invocations: ocr.skipped_xobject_invocations,
+        skipped_xobject_pages: ocr.skipped_xobject_pages.clone(),
         ..ProductionTelemetry::default()
     };
 
@@ -8808,4 +8532,48 @@ pub fn extract_pdf_location(content_ext: &ContentExt) -> Result<PdfLocation, Out
         message: "no PDF location data found in ContentExt".to_string(),
         context: ErrorContext::default(),
     })
+}
+
+#[cfg(test)]
+mod function_tests {
+    use super::Function;
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    #[test]
+    fn calculator_and_stitching_tint_transforms_do_not_panic() {
+        let doc = Document::with_version("1.5");
+        let calculator = Object::Stream(Stream::new(
+            dictionary! { "FunctionType" => 4, "Domain" => vec![0.into(), 1.into()],
+                          "Range" => vec![0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into(), 0.into(), 1.into()] },
+            b"{ dup dup dup }".to_vec(),
+        ));
+        assert!(matches!(Function::new(&doc, &calculator), Function::Type4));
+        let stitching = Object::Dictionary(dictionary! { "FunctionType" => 3 });
+        assert!(matches!(Function::new(&doc, &stitching), Function::Type3));
+    }
+}
+
+#[cfg(test)]
+mod type1c_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn a_named_or_predefined_encoding_overrides_the_type1c_table() {
+        let doc = Document::new();
+        let name = Object::Name(b"MacRomanEncoding".to_vec());
+        let mut based = Dictionary::new();
+        based.set("BaseEncoding", name.clone());
+        let based = Object::Dictionary(based);
+        let differences_only = Object::Dictionary(Dictionary::new());
+
+        assert!(!type1c_builtin_encoding_applies(&doc, Some(&name), false));
+        assert!(!type1c_builtin_encoding_applies(&doc, Some(&based), false));
+        assert!(!type1c_builtin_encoding_applies(&doc, None, true));
+        assert!(type1c_builtin_encoding_applies(
+            &doc,
+            Some(&differences_only),
+            false
+        ));
+        assert!(type1c_builtin_encoding_applies(&doc, None, false));
+    }
 }
