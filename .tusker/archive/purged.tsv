@@ -1,0 +1,15 @@
+PDF-T-0001	Fix Supreme Court legal PDF parse-quality false positives	2026-12-08T14:24:43Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0002	reportlab PDFs return empty_text on backend's pinned pdf-extract (de635f7); current main extracts them — bisect fix + add regression	2026-12-08T14:24:43Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0005	SC-judgment corpus benchmark harness — release-mode per-doc timing with normalized metrics (Mac baseline)	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0006	Constrained-core benchmark variants — 2-core and efficiency-core runs emulating the cloud serve box	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0007	Extraction optimization pass — profile-driven wins on the corpus benchmark, quality unchanged	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0008	Upgrade lopdf to >=0.42 and add RUSTSEC-2026-0187 deep-nesting fixture	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0009	Fast pre-classifier: sampled operator scan with per-page OCR reason codes	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0010	Library-level parse budgets: page, object, recursion, decompression limits	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0011	Paired baseline/candidate regression harness with per-document thresholds	2026-12-08T14:24:44Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0012	Byte-level page-count fallback for unparseable PDFs	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0013	Port text-quality checks with multilingual recalibration	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0014	Typed error taxonomy replacing string PDF errors	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0015	Bounded auditable container repairs for malformed PDFs	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0016	Encrypted PDF handling: password support with redaction and distinct outcomes	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
+PDF-T-0017	Make decompression limits evidence-based and configurable	2026-12-08T14:24:45Z	2026-12-09T08:26:34Z	human:sarav	force purge of cancelled work
