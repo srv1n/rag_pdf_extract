@@ -9,7 +9,6 @@ tests/docs_cache
 /pdfminer
 pdfminer
 pdfminer/*
-AGENTS.md
 .DS_Store
 
 # Standing Supreme Court corpus and generated benchmark runs/reports.
